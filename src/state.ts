@@ -281,8 +281,9 @@ async function releaseLock(paths, token) {
     await rmdir(paths.lockDirectory);
 }
 
-/** Serialize a project's lifecycle commands; wait is bounded to at most one hour. */
-export async function withProjectLock<T>(projectRoot: string, action: () => Promise<T> | T, options: { timeoutMs?: number; pollIntervalMs?: number; orphanAfterMs?: number; isProcessAliveImpl?: typeof isProcessAlive } = {}) {
+type LockOptions = { timeoutMs?: number; pollIntervalMs?: number; orphanAfterMs?: number; isProcessAliveImpl?: typeof isProcessAlive };
+
+async function withStateLock<T>(paths: ReturnType<typeof getProjectStatePaths>, action: () => Promise<T> | T, options: LockOptions, timeoutError: { message: string; code: string }) {
     if (typeof action !== "function") throw new TypeError("项目锁需要一个回调函数");
     const requestedTimeout = options.timeoutMs ?? 3000;
     const pollIntervalMs = options.pollIntervalMs ?? 50;
@@ -292,7 +293,6 @@ export async function withProjectLock<T>(projectRoot: string, action: () => Prom
         || !Number.isFinite(orphanAfterMs) || orphanAfterMs < 0) {
         throw new TypeError("项目锁等待参数无效");
     }
-    const paths = getProjectStatePaths(projectRoot);
     await prepareDirectory(paths, true);
     const token = randomUUID();
     const owner = { version: 1, token, pid: process.pid, projectRoot: paths.projectRoot, createdAt: new Date().toISOString() };
@@ -308,7 +308,7 @@ export async function withProjectLock<T>(projectRoot: string, action: () => Prom
             }
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
-                throw stateError("等待项目操作锁超时；另一个命令可能正在启动或停止 Creator", "PROJECT_LOCK_TIMEOUT", paths.lockDirectory);
+                throw stateError(timeoutError.message, timeoutError.code, paths.lockDirectory);
             }
             await wait(Math.min(pollIntervalMs, remaining));
             continue;
@@ -336,4 +336,32 @@ export async function withProjectLock<T>(projectRoot: string, action: () => Prom
             if (actionError && typeof actionError === "object") actionError.lockReleaseError = error;
         }
     }
+}
+
+/** Serialize a project's lifecycle commands; wait is bounded to at most one hour. */
+export async function withProjectLock<T>(projectRoot: string, action: () => Promise<T> | T, options: LockOptions = {}) {
+    return withStateLock(getProjectStatePaths(projectRoot), action, options, {
+        message: "等待项目操作锁超时；另一个命令可能正在启动或停止 Creator",
+        code: "PROJECT_LOCK_TIMEOUT",
+    });
+}
+
+/** A persistent preview profile has its own lock, independent of Creator lifecycle commands. */
+export async function withPreviewProfileLock<T>(projectRoot: string, browser: "edge" | "chrome", action: (profile: string) => Promise<T> | T) {
+    if (browser !== "edge" && browser !== "chrome") throw new TypeError("不支持的预览浏览器");
+    const paths = getProjectStatePaths(projectRoot);
+    paths.lockDirectory = join(paths.directory, `preview-${browser}.lock`);
+    const profile = join(paths.directory, `preview-profile-${browser}`);
+    return withStateLock(paths, async () => {
+        try {
+            await mkdir(profile, { mode: 0o700 });
+        } catch (error) {
+            if (error.code !== "EEXIST") throw error;
+        }
+        await inspectDirectory(profile);
+        return action(profile);
+    }, { timeoutMs: 0 }, {
+        message: "该项目的浏览器预览配置正在使用中，请先关闭现有预览",
+        code: "PREVIEW_PROFILE_IN_USE",
+    });
 }

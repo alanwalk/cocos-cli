@@ -2,14 +2,16 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, openSync, writeSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { lstat, readFile, readlink } from "node:fs/promises";
+import { createConnection } from "node:net";
+import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { CocosCliError } from "./errors.js";
 import { fileIsFile } from "./files.js";
-import { prepareProjectStateDirectory } from "./state.js";
+import { isProcessAlive } from "./processes.js";
+import { launchDetached } from "./runner.js";
+import { withPreviewProfileLock } from "./state.js";
 
 export const PREVIEW_BROWSERS = ["edge", "chrome"] as const;
 type BrowserName = typeof PREVIEW_BROWSERS[number];
@@ -68,6 +70,19 @@ export function getBrowserPreviewUrl(data: { mode?: string; localUrl?: string; u
     return url;
 }
 
+/** Hand off to the browser's normal profile singleton, without taking ownership. */
+export async function openPreviewInBrowser(browser: Browser, url: URL, env: NodeJS.ProcessEnv, launch = launchDetached) {
+    const address = getBrowserPreviewUrl({ mode: "browser", localUrl: url.href });
+    try {
+        // No profile override, debugging flags, shell, or browser-wide controls.
+        // On macOS, open -a could route to another instance using an isolated profile.
+        await launch(browser.path, [address.href], { env, windowsHide: false });
+    } catch (error) {
+        throw new CocosCliError("无法将预览交给 " + browser.name, { code: "PREVIEW_BROWSER_OPEN_FAILED", cause: error });
+    }
+    return { logCapture: false, handoff: "requested" as const };
+}
+
 function sanitizeLog(value: string) {
     return value
         .replace(/\bBearer\s+[A-Za-z0-9_.~+/=-]+/gi, "Bearer [redacted]")
@@ -76,27 +91,97 @@ function sanitizeLog(value: string) {
         .slice(0, 2200);
 }
 
-async function findInitialTab(profile: string, signal: AbortSignal) {
-    while (!signal.aborted) {
-        const activePort = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(error => {
-            if (error.code !== "ENOENT") throw error;
-            return "";
+export function createPreviewArguments(browser: BrowserName, profile: string) {
+    return [
+        "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+        "--disable-background-mode", "--disable-sync", "--disable-extensions",
+        "--disable-default-apps", "--disable-component-extensions-with-background-pages",
+        // Microsoft Playwright also disables Edge's forced browser sign-in feature.
+        ...(browser === "edge" ? ["--disable-features=msForceBrowserSignIn"] : []),
+        "--new-window", "--user-data-dir=" + profile, "about:blank",
+    ];
+}
+
+async function readActivePort(profile: string) {
+    const path = join(profile, "DevToolsActivePort");
+    try {
+        const info = await lstat(path);
+        if (info.isSymbolicLink() || !info.isFile() || info.size > 4096) {
+            throw new CocosCliError("预览调试端口文件不安全", { code: "PREVIEW_PROFILE_UNSAFE", details: [path] });
+        }
+        return await readFile(path, "utf8");
+    } catch (error) {
+        if (error.code === "ENOENT") return "";
+        throw error;
+    }
+}
+
+function parseActivePort(content: string) {
+    const [port, browserPath] = content.trim().split(/\r?\n/);
+    if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535 ||
+        !/^\/devtools\/browser\/[a-f0-9-]+$/i.test(browserPath ?? "")) return null;
+    return { port: Number(port), browserPath };
+}
+
+function portInUse(port: number): Promise<boolean> {
+    return new Promise(resolve => {
+        const socket = createConnection({ host: "127.0.0.1", port });
+        const finish = (occupied: boolean) => { socket.destroy(); resolve(occupied); };
+        socket.setTimeout(400, () => finish(true));
+        socket.once("connect", () => finish(true));
+        // Only a confirmed refusal proves the previous port is no longer listening.
+        socket.once("error", error => finish((error as NodeJS.ErrnoException).code !== "ECONNREFUSED"));
+    });
+}
+
+/** Never attach to a prior browser, even if its CLI owner has exited. */
+async function checkProfileAvailable(profile: string) {
+    const previous = await readActivePort(profile);
+    const endpoint = parseActivePort(previous);
+    if (endpoint && await portInUse(endpoint.port)) {
+        throw new CocosCliError("专用预览浏览器仍在运行，请先关闭其窗口", { code: "PREVIEW_PROFILE_IN_USE", details: [profile] });
+    }
+    // Chromium on macOS/Linux records the live singleton owner as a symlink.
+    // Do not remove it: the browser alone owns and recovers this lock.
+    if (process.platform !== "win32") {
+        const owner = await readlink(join(profile, "SingletonLock")).catch(error => {
+            if (error.code === "ENOENT" || error.code === "EINVAL") return "";
+            throw error;
         });
-        const port = activePort.split(/\r?\n/, 1)[0];
-        if (/^\d{1,5}$/.test(port)) {
-            const endpoint = new URL("http://127.0.0.1:" + port);
-            const response = await fetch(new URL("/json/list", endpoint), { signal });
-            if (!response.ok) throw new Error("浏览器未能列出标签页（HTTP " + response.status + "）");
-            const targets: DebugTab[] = await response.json();
-            const pages = targets.filter(target => target.type === "page");
-            const tab = pages[0];
-            if (pages.length === 1 && tab.url === "about:blank" && tab.webSocketDebuggerUrl) {
-                const socketUrl = new URL(tab.webSocketDebuggerUrl);
-                if (socketUrl.protocol !== "ws:" || socketUrl.host !== endpoint.host ||
-                    socketUrl.pathname !== "/devtools/page/" + tab.id) {
-                    throw new Error("浏览器返回的标签页调试地址与本机端口不匹配");
+        const pid = Number(owner.match(/-(\d+)$/)?.[1]);
+        if (isProcessAlive(pid)) {
+            throw new CocosCliError("专用预览浏览器配置仍被占用", { code: "PREVIEW_PROFILE_IN_USE", details: [profile] });
+        }
+    }
+    return previous;
+}
+
+async function findInitialTab(profile: string, previous: string, signal: AbortSignal) {
+    while (!signal.aborted) {
+        const activePort = await readActivePort(profile);
+        const current = activePort !== previous ? parseActivePort(activePort) : null;
+        if (current) {
+            const endpoint = new URL("http://127.0.0.1:" + current.port);
+            const version = await fetch(new URL("/json/version", endpoint), { signal });
+            if (version.ok) {
+                const { webSocketDebuggerUrl } = await version.json();
+                if (webSocketDebuggerUrl !== "ws://" + endpoint.host + current.browserPath) {
+                    throw new Error("浏览器调试地址与本次启动记录不匹配");
                 }
-                return socketUrl;
+                const response = await fetch(new URL("/json/list", endpoint), { signal });
+                if (!response.ok) throw new Error("浏览器未能列出标签页（HTTP " + response.status + "）");
+                const targets: DebugTab[] = await response.json();
+                const pages = targets.filter(target => target.type === "page");
+                const tab = pages[0];
+                if (pages.length === 1 && tab.url === "about:blank" && tab.webSocketDebuggerUrl) {
+                    const socketUrl = new URL(tab.webSocketDebuggerUrl);
+                    if (socketUrl.protocol !== "ws:" || socketUrl.host !== endpoint.host ||
+                        socketUrl.pathname !== "/devtools/page/" + tab.id) {
+                        throw new Error("浏览器返回的标签页调试地址与本机端口不匹配");
+                    }
+                    signal.throwIfAborted();
+                    return socketUrl;
+                }
             }
         }
         await delay(100, undefined, { signal });
@@ -215,12 +300,16 @@ interface CaptureOptions {
     onCleanupError: (path: string) => void;
 }
 
-export async function capturePreviewLogs({ projectRoot, url, browser, env, timeoutMs = 15000, onStart, onCleanupError }: CaptureOptions) {
+export async function capturePreviewLogs(options: CaptureOptions) {
     if (typeof WebSocket !== "function") {
         throw new CocosCliError("预览日志采集需要 Node.js 22 或支持内置 WebSocket 的 Node.js", { code: "PREVIEW_WEBSOCKET_UNAVAILABLE" });
     }
-    const directory = await prepareProjectStateDirectory(projectRoot);
-    const logPath = join(directory, "preview-" + randomUUID() + ".jsonl");
+    return withPreviewProfileLock(options.projectRoot, options.browser.name, profile => captureOwnedPreview(options, profile));
+}
+
+async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onStart, onCleanupError }: CaptureOptions, profile: string) {
+    const previous = await checkProfileAvailable(profile);
+    const logPath = join(profile, "..", "preview-" + randomUUID() + ".jsonl");
     const log = openSync(logPath, "wx", 0o600);
     const interrupt = new AbortController();
     const interrupted = () => interrupt.abort();
@@ -229,21 +318,14 @@ export async function capturePreviewLogs({ projectRoot, url, browser, env, timeo
     let child: ReturnType<typeof spawn>;
     let exited: Promise<void>;
     let socket: WebSocket;
-    let profile: string;
-    let temp: string;
     let bytes = 0;
     let entries = 0;
     let dropped = 0;
     let reason: StopReason;
     try {
-        temp = await realpath(tmpdir());
-        profile = await mkdtemp(join(temp, "cocos-preview-"));
         const startup = AbortSignal.any([interrupt.signal, AbortSignal.timeout(timeoutMs)]);
         const browserExit = new AbortController();
-        child = spawn(browser.path, [
-            "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
-            "--disable-background-mode", "--new-window", "--user-data-dir=" + profile, "about:blank",
-        ], { env, windowsHide: false, stdio: "ignore" });
+        child = spawn(browser.path, createPreviewArguments(browser.name, profile), { env, windowsHide: false, stdio: "ignore" });
         exited = new Promise(resolve => {
             child.once("exit", () => {
                 browserExit.abort(new Error("浏览器已经退出"));
@@ -255,7 +337,7 @@ export async function capturePreviewLogs({ projectRoot, url, browser, env, timeo
             });
         });
         const connect = AbortSignal.any([startup, browserExit.signal]);
-        const socketUrl = await findInitialTab(profile, connect);
+        const socketUrl = await findInitialTab(profile, previous, connect);
         socket = new WebSocket(socketUrl);
         const writeLog = (entry: LogEntry) => {
             const line = JSON.stringify({
@@ -292,15 +374,9 @@ export async function capturePreviewLogs({ projectRoot, url, browser, env, timeo
             child.kill();
             await Promise.race([exited, delay(1500, undefined, { ref: false })]);
         }
-        if (profile) {
-            try {
-                const actual = await realpath(profile);
-                if (actual !== profile || dirname(actual) !== temp) throw new Error("临时浏览器目录已变化");
-                await rm(actual, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-            } catch {
-                onCleanupError(profile);
-            }
-        }
+        // Preserve this isolated profile for the next preview. If its browser
+        // still owns the profile, the next invocation will refuse to attach.
+        if (child?.pid && child.exitCode === null && !child.signalCode) onCleanupError(profile);
     }
-    return { logPath, entries, dropped, reason };
+    return { logPath, profilePath: profile, entries, dropped, reason };
 }

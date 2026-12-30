@@ -18,7 +18,7 @@
 | 原生构建 | 临时 2D 项目的 Web Desktop 构建返回 Creator `36`、CLI `0`，生成了 `index.html`。 |
 | 项目级 Funplay | 已核对 本地 Creator 示例项目 的在线项目端点。Codex 在该工作区可读取项目级注册，在工作区外不加载该条目。 |
 
-实机范围覆盖 Windows 和 Web Desktop。macOS、其他构建平台以及真实编辑器中的未保存保护、正常退出和重启作为独立验收项。自动回归覆盖了相关的协议、锁、超时和生命周期控制路径。
+实机范围覆盖 Windows 和 Web Desktop。2026-12-30 另在 macOS 验证 Edge 独立持久配置冷启动复用、正常项目预览和交给现有常规 Edge 两条路径；常规模式不采集日志，独立模式不会接管其他浏览器。不以无提示推断帐号匿名。其他构建平台以及真实编辑器中的未保存保护、正常退出和重启作为独立验收项。自动回归覆盖了相关的协议、锁、超时和生命周期控制路径。
 
 ## 1. 从源码、tarball 和安装后的命令验证
 
@@ -29,7 +29,7 @@ npm ci
 npm test
 npm run check
 npm pack
-npm install -g ./alanwalk-cocos-cli-1.0.0.tgz
+npm install -g ./alanwalk-cocos-cli-1.1.0.tgz
 cocos --version
 cocos --help
 ```
@@ -44,7 +44,7 @@ cocos --help
 
 ### npm 自动发布
 
-`.github/workflows/npm-publish.yml` 在 GitHub Release 发布时触发。Release tag 必须与 `package.json` 一致，例如版本 `1.0.0` 对应 `v1.0.0`。Windows、macOS 和 Linux 的打包验收通过后，Ubuntu job 使用 npm Trusted Publishing 发布。正式版用 `latest`，预发布版用 `next`。
+`.github/workflows/npm-publish.yml` 在 GitHub Release 发布时触发。Release tag 必须与 `package.json` 一致，例如版本 `1.1.0` 对应 `v1.1.0`。Windows、macOS 和 Linux 的打包验收通过后，Ubuntu job 使用 npm Trusted Publishing 发布。正式版用 `latest`，预发布版用 `next`。
 
 在 npm 包设置的 **Trusted Publishing** 中添加 GitHub Actions，组织或用户填写 `alanwalk`，仓库填写 `cocos-cli`，工作流文件名填写 `npm-publish.yml`，并允许 `npm publish`。如果包还未在 registry 建档，先由有权限的账号完成首次发布，再为后续版本配置此流程。 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
 
@@ -102,6 +102,10 @@ cocos mcp doctor --project $projectA --json
 - 关闭临时项目的 Funplay 服务及其自动启动配置后验证 `ensure --timeout-ms 15000 --request-timeout-ms 1000 --json`。确认到期返回，并保持仍在运行的 Creator。恢复服务后，`ensure` 应能复用实例。
 - 在目标项目的 `.codex/config.toml` 配置项目 URL。分别在项目目录和项目外运行 `codex mcp list`，核对项目级注册作用域。用该工作区的新聊天检查 Funplay 工具可用性及项目路径。
 
+### 独立浏览器预览
+
+在浏览器预览模式运行两次 `cocos mcp preview --project <项目> --browser edge --isolated --json`（正常关闭后再运行），核对输出的 `profilePath` 相同，调试端口属于各次新启动的独立浏览器，均只有游戏标签页且无同步确认或扩展欢迎页。Edge 在部分系统上可能仍自动带入浏览器帐号，即使同步已禁用；该行为与浏览器和系统策略相关，不应将无同步提示等同于匿名。另开同项目同浏览器预览应拒绝，不关闭已有窗口或日常浏览器。换项目或 Chrome 配置应不同；正常退出后专用配置和各次日志保留。浏览器管理策略仍可能限制可用功能，CLI 不修改系统策略。
+
 ### 安装、更新与注册
 
 在临时 Creator 项目验证 `cocos mcp setup`、`setup --global`、`update`。全局路径应匹配该项目声明的 Creator 版本。核对 SHA256 失败时原扩展保持完好，成功更新时可从返回的 `backupPath` 找到旧扩展。测试全局安装时使用隔离的用户目录。
@@ -113,6 +117,10 @@ cocos mcp doctor --project $projectA --json
 用错误项目端点验证注册被拒绝。用已有本地改动的 Skill 验证重跑保持原文。完成注册并重新加载客户端后，通过 Agent 的 Funplay 工具只读核验项目身份。
 
 就绪表示已验证编辑器服务。场景载入、导入、脚本编译和构建的结果各自记录。
+
+### 日常浏览器复用
+
+保留正在运行的正常 Edge 和独立预览，运行 `cocos mcp preview --project <项目> --browser edge --json`。确认本机游戏 URL 由日常浏览器打开、原窗口和独立预览均保留，无专用 profile 新建、调试配置修改或日志采集；命令立即返回 `browserMode: "reuse"`、`logCapture: false`、`handoff: "requested"`，不承诺实际网页载入成功。正常浏览器未运行时允许正常启动，但 CLI 不管理其生命周期。不启动游戏以外的标签页或读取其他会话内容；不为采集日志而启用日常浏览器的远程调试。无可用浏览器时应报错，不启动其他预览实例。
 
 ## 4. 原生构建、JSON 和产物
 

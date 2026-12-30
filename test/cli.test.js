@@ -21,7 +21,7 @@ test("--version 输出包名和版本", () => {
     const result = runCli(["--version"]);
 
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /^@alanwalk\/cocos-cli 1\.0\.0/m);
+    assert.match(result.stdout, /^@alanwalk\/cocos-cli 1\.1\.0/m);
 });
 
 test("--help 列出核心命令", () => {
@@ -40,6 +40,13 @@ test("mcp preview accepts Edge and Chrome browser selectors", () => {
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /Usage: cocos mcp preview \[options\]/);
     assert.match(help.stdout, /choices: "edge", "chrome"/);
+    assert.match(help.stdout, /--isolated\s+使用独立浏览器/);
+    assert.doesNotMatch(help.stdout, /--browser-mode|--reuse-browser/);
+    for (const option of [["--browser-mode", "reuse"], ["--reuse-browser"], ["--isolated=reuse"]]) {
+        const mode = runCli(["mcp", "preview", ...option, "--json"]);
+        assert.equal(mode.status, 1);
+        assert.equal(JSON.parse(mode.stdout).error.code, "INVALID_ARGUMENT");
+    }
     const unsupported = runCli(["mcp", "preview", "--browser", "firefox", "--json"]);
     assert.equal(unsupported.status, 1);
     assert.equal(JSON.parse(unsupported.stdout).error.code, "INVALID_ARGUMENT");

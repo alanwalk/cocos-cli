@@ -7,6 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+import { runCli as invokeCli } from "../dist/cli.js";
+import { withPreviewProfileLock } from "../dist/state.js";
 
 const cliPath = fileURLToPath(new URL("../bin/cocos.js", import.meta.url));
 const PROTOCOL_VERSION = "2025-11-25";
@@ -80,7 +84,7 @@ async function startFunplay(t, root, options = {}) {
             assert.equal(rpc.method, "tools/call");
             assert.equal(rpc.params.arguments.expected_context, context.expected_context);
             const name = rpc.params.name;
-            assert.ok(["get_project_info", "get_editor_state", "execute_javascript"].includes(name), `Unexpected tool: ${name}`);
+            assert.ok(["get_project_info", "get_editor_state", "execute_javascript", ...(options.preview ? ["get_preview_mode"] : [])].includes(name), `Unexpected tool: ${name}`);
             if (name === "execute_javascript") {
                 assert.equal(rpc.params.arguments.context, "editor");
                 assert.equal(rpc.params.arguments.code, "function run({ context }) { return { packagePath: context.packagePath }; }");
@@ -103,6 +107,7 @@ async function startFunplay(t, root, options = {}) {
             let data;
             if (name === "execute_javascript") data = { packagePath: options.packagePath };
             else if (name === "get_project_info") data = info;
+            else if (name === "get_preview_mode") data = options.preview;
             else data = {
                 extensionName: info.extensionName,
                 version: info.version,
@@ -162,6 +167,44 @@ async function runCli(project, commands, extraArgs = []) {
     assert.equal(existsSync(project.missingEditor), false, "Tests never provide a real Creator executable");
     return { ...result, data };
 }
+
+test("integration: default preview reuses normal browser; --isolated uses its own profile lock", async (t) => {
+    if (process.platform === "win32") return t.skip("POSIX browser launch fixture");
+    const project = projectFixture(t);
+    const localUrl = "http://localhost:7456/?scene=Main&mode=preview";
+    const server = await startFunplay(t, project.root, { preview: { mode: "browser", localUrl } });
+    const browser = join(project.root, "microsoft-edge");
+    const argv = join(project.root, "browser-argv.txt");
+    writeFileSync(browser, '#!/bin/sh\nprintf "%s\\n" "$@" > "$BROWSER_ARGV.tmp" && /bin/mv "$BROWSER_ARGV.tmp" "$BROWSER_ARGV"\n', { mode: 0o700 });
+    const env = { ...process.env, PATH: project.root, BROWSER_ARGV: argv };
+    for (const key of ["COCOS_MCP_HOST", "COCOS_MCP_PORT", "COCOS_CLI_MCP_URL", "COCOS_CREATOR_PATH", "COCOS_CLI_DEBUG"]) delete env[key];
+    const output = [], stderr = [];
+    const cliArgs = ["mcp", "preview", "--project", project.root, "--browser", "edge",
+        "--mcp-url", server.endpoint, "--editor", project.missingEditor, "--timeout-ms", "5000", "--json"];
+    const cliContext = { cwd: project.root, platform: "linux", env, output: text => output.push(text), errorOutput: text => stderr.push(text) };
+    const exitCode = await invokeCli(cliArgs, cliContext);
+    assert.equal(exitCode, 0, output.join("\n") + stderr.join("\n"));
+    assert.equal(output.length, 1);
+    assert.deepEqual(JSON.parse(output[0]), {
+        command: "mcp preview", ok: true, projectRoot: project.root, browser: "edge", browserMode: "reuse",
+        url: "http://localhost:7456/", logCapture: false, handoff: "requested",
+    });
+    assert.equal(stderr.length, 0);
+    for (let attempt = 0; attempt < 100 && !existsSync(argv); attempt++) await delay(20);
+    assert.equal(readFileSync(argv, "utf8"), localUrl + "\n");
+    assert.equal(existsSync(join(project.root, "temp", "cocos-cli", "preview-profile-edge")), false);
+    assert.equal(existsSync(join(project.root, "temp", "cocos-cli", "preview-edge.lock")), false);
+    assert.equal(server.requests.filter(request => request.params?.name === "get_preview_mode").length, 1);
+
+    // Only the explicit --isolated flag enters the isolated profile lock.
+    await withPreviewProfileLock(project.root, "edge", async () => {
+        output.length = 0;
+        unlinkSync(argv);
+        assert.equal(await invokeCli([...cliArgs, "--isolated"], cliContext), 1);
+        assert.equal(JSON.parse(output[0]).error.code, "PREVIEW_PROFILE_IN_USE");
+        assert.equal(existsSync(argv), false, "--isolated must not hand off to normal browser");
+    });
+});
 
 test("integration: status --json verifies a running project without an installed editor", async (t) => {
     const project = projectFixture(t);

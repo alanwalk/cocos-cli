@@ -17,7 +17,7 @@ import { loadProject } from "./project.js";
 import { packageManifest } from "./package-info.js";
 import { launchDetached, waitForChild } from "./runner.js";
 import { callMcpTool } from "./mcp.js";
-import { capturePreviewLogs, getBrowserPreviewUrl, PREVIEW_BROWSERS, resolvePreviewBrowser } from "./preview.js";
+import { capturePreviewLogs, getBrowserPreviewUrl, openPreviewInBrowser, PREVIEW_BROWSERS, resolvePreviewBrowser } from "./preview.js";
 
 interface CliValues {
     project?: string;
@@ -33,6 +33,7 @@ interface CliValues {
     logDest?: string;
     mcpUrl?: string;
     browser?: typeof PREVIEW_BROWSERS[number];
+    isolated?: boolean;
     client?: FunplayClient;
     skills?: boolean;
     scope?: "project" | "user";
@@ -318,17 +319,25 @@ async function runPreview(options: Required<CliContext>, values: CliValues) {
     const { connection, timeoutMs } = await connectProjectMcp(lifecycle);
     const { data } = await callMcpTool({ connection, name: "get_preview_mode", timeoutMs });
     const url = getBrowserPreviewUrl(data);
+    const previewUrl = url.origin + url.pathname;
+    const browserMode = values.isolated ? "isolated" : "reuse";
+    const result = { command: "mcp preview", ok: true, projectRoot, browser: browser.name, browserMode, url: previewUrl };
+    if (browserMode === "reuse") {
+        const handoff = await openPreviewInBrowser(browser, url, options.env);
+        if (values.json) options.output(JSON.stringify({ ...result, ...handoff }, null, 2));
+        else options.output(`已将预览地址交给 ${browser.name}：${previewUrl}\n浏览器由你管理；复用模式不自动采集日志。`);
+        return 0;
+    }
     const started = (logPath: string) => options.errorOutput(
         `已打开 ${browser.name} 预览。关闭测试标签页或按 Ctrl+C 结束采集。\n日志：${logPath}`,
     );
-    const cleanupFailed = (profile: string) => options.errorOutput(`浏览器临时配置目录未清理：${profile}`);
+    const cleanupFailed = (profile: string) => options.errorOutput(`专用预览浏览器未正常退出，请关闭其窗口：${profile}`);
     const capture = await capturePreviewLogs({
         projectRoot, browser, url, env: options.env, timeoutMs: values.timeoutMs,
         onStart: started, onCleanupError: cleanupFailed,
     });
     if (values.json) {
-        const previewUrl = url.origin + url.pathname;
-        options.output(JSON.stringify({ command: "mcp preview", ok: true, projectRoot, browser: browser.name, url: previewUrl, ...capture }, null, 2));
+        options.output(JSON.stringify({ ...result, logCapture: true, ...capture }, null, 2));
     } else {
         options.output(`采集结束，记录 ${capture.entries} 条日志。${capture.dropped ? `达到容量上限，略过 ${capture.dropped} 条。` : ""}\n${capture.logPath}`);
     }
@@ -446,8 +455,9 @@ function registerCommands(options: Required<CliContext>, setExitCode: (code: num
     action(ensure, (values) => runLifecycle("ensure", options, values));
     action(mcp.command("status").description("查看目标项目进程和 MCP 状态"), (values) => runLifecycle("status", options, values));
     action(mcp.command("doctor").description("诊断 Creator 版本、进程和 MCP"), (values) => runLifecycle("doctor", options, values));
-    const preview = mcp.command("preview").description("打开当前场景的浏览器预览并持续采集日志")
-        .addOption(new Option("--browser <浏览器>", "选择本机浏览器，默认自动查找").choices(PREVIEW_BROWSERS));
+    const preview = mcp.command("preview").description("打开当前场景的浏览器预览（默认复用日常浏览器）")
+        .addOption(new Option("--browser <浏览器>", "选择本机浏览器，默认自动查找").choices(PREVIEW_BROWSERS))
+        .option("--isolated", "使用独立浏览器并持续采集日志（默认复用日常浏览器）");
     action(preview, (values) => runPreview(options, values));
     const stop = mcp.command("stop").description("通过 Funplay 请求 Creator 正常退出")
         .option("--save", "退出前保存当前场景");
