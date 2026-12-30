@@ -29,7 +29,7 @@ npm ci
 npm test
 npm run check
 npm pack
-npm install -g ./alanwalk-cocos-cli-1.1.0.tgz
+npm install -g ./alanwalk-cocos-cli-1.1.1.tgz
 cocos --version
 cocos --help
 ```
@@ -44,7 +44,7 @@ cocos --help
 
 ### npm 自动发布
 
-`.github/workflows/npm-publish.yml` 在 GitHub Release 发布时触发。Release tag 必须与 `package.json` 一致，例如版本 `1.1.0` 对应 `v1.1.0`。Windows、macOS 和 Linux 的打包验收通过后，Ubuntu job 使用 npm Trusted Publishing 发布。正式版用 `latest`，预发布版用 `next`。
+`.github/workflows/npm-publish.yml` 在 GitHub Release 发布时触发。Release tag 必须与 `package.json` 一致，例如版本 `1.1.1` 对应 `v1.1.1`。Windows、macOS 和 Linux 的打包验收通过后，Ubuntu job 使用 npm Trusted Publishing 发布。正式版用 `latest`，预发布版用 `next`。
 
 在 npm 包设置的 **Trusted Publishing** 中添加 GitHub Actions，组织或用户填写 `alanwalk`，仓库填写 `cocos-cli`，工作流文件名填写 `npm-publish.yml`，并允许 `npm publish`。如果包还未在 registry 建档，先由有权限的账号完成首次发布，再为后续版本配置此流程。 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
 

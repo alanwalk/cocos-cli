@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import test from "node:test";
 
 import { callMcpTool, discoverMcpEndpoints, getProjectIdentity, getProjectPort, normalizeMcpEndpoint, normalizeProjectPath, probeMcp } from "../dist/mcp.js";
@@ -94,26 +94,70 @@ function funplayHandler(root, options = {}) {
     return { handler, calls };
 }
 
+function expectedDiscovery(roots, fixedPort) {
+    const paths = new Set(roots.map(root => {
+        const windows = process.platform === "win32" || /^[a-z]:[\\/]/i.test(root) || root.startsWith("\\\\");
+        const absolute = (windows ? win32 : posix).resolve(root).replace(/\\/g, "/");
+        return windows ? absolute.toLowerCase() : absolute;
+    }));
+    return [...paths].flatMap(root => {
+        const identity = createHash("sha256").update(`funplay-cocos-mcp:${root}`).digest("hex").slice(0, 24);
+        const port = fixedPort ?? 20000 + (Number.parseInt(identity.slice(0, 8), 16) % 10000);
+        return Array.from({ length: 21 }, (_, offset) => `http://127.0.0.1:${port + offset}/mcp/project/${identity}/`);
+    });
+}
+
 test("discovery follows Funplay project hash, fixed ports and bounded collision fallback", (t) => {
     const project = fixture(t);
     const rootPath = project.root.replace(/\\/g, "/");
     const expectedId = createHash("sha256").update(`funplay-cocos-mcp:${process.platform === "win32" ? rootPath.toLowerCase() : rootPath}`).digest("hex").slice(0, 24);
     assert.equal(getProjectIdentity(project.root), expectedId);
+    const roots = [project.root, realpathSync.native(project.root)];
+    const expected = expectedDiscovery(roots);
     const urls = discoverMcpEndpoints({ projectRoot: project.root, env: {} });
-    assert.equal(urls.length, 21);
+    // Windows temp paths can resolve from a short name to a distinct lexical identity.
+    // Both identities have exactly 21 ordered probes, with equal identities deduplicated.
+    assert.deepEqual(urls, expected);
+    assert.equal(new Set(urls).size, urls.length);
     assert.equal(urls[0], `http://127.0.0.1:${getProjectPort(project.root)}/mcp/project/${expectedId}/`);
-    assert.equal(Number(new URL(urls.at(-1)).port), getProjectPort(project.root) + 20);
+    assert.equal(Number(new URL(urls[20]).port), getProjectPort(project.root) + 20);
     const configPath = join(project.root, "funplay-cocos-mcp.config.json");
     writeFileSync(configPath, JSON.stringify({ portMode: "fixed", port: 8766 }));
-    assert.equal(new URL(discoverMcpEndpoints({ projectRoot: project.root, env: {} })[0]).port, "8766");
+    assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, env: {} }), expectedDiscovery(roots, 8766));
     writeFileSync(configPath, JSON.stringify({ port: 8765 }));
-    assert.equal(new URL(discoverMcpEndpoints({ projectRoot: project.root, env: {} })[0]).port, "8765");
-    assert.equal(new URL(discoverMcpEndpoints({ projectRoot: project.root, env: { COCOS_MCP_PORT: "9876" } })[0]).port, "9876");
+    const fixed = expectedDiscovery(roots, 8765);
+    assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, env: {} }), fixed);
+    assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, env: { COCOS_MCP_PORT: "9876" } }), expectedDiscovery(roots, 9876));
     const saved = "http://127.0.0.1:8888/mcp";
-    assert.equal(discoverMcpEndpoints({ projectRoot: project.root, stateEndpoint: saved, env: {} })[0], saved);
+    assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, stateEndpoint: saved, env: {} }), [saved, ...fixed]);
+    assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, stateEndpoint: fixed[0], env: {} }), fixed);
     assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, explicitUrl: saved, env: {} }), [saved]);
     assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, config: { url: saved }, env: {} }), [saved]);
     assert.deepEqual(discoverMcpEndpoints({ projectRoot: project.root, config: { url: "http://127.0.0.1:1/" }, env: { COCOS_CLI_MCP_URL: saved } }), [saved]);
+});
+
+test("discovery preserves a distinct Windows short-path alias and deduplicates normalized identities", (t) => {
+    const lexical = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\cocos-cli-fixture";
+    const expanded = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\cocos-cli-fixture";
+    let canonical = expanded;
+    t.mock.method(realpathSync, "native", root => {
+        assert.equal(root, lexical);
+        return canonical;
+    });
+    const expected = expectedDiscovery([lexical, expanded]);
+    const actual = discoverMcpEndpoints({ projectRoot: lexical, env: {} });
+    assert.equal(expected.length, 42);
+    assert.deepEqual(actual, expected);
+    assert.equal(new Set(actual).size, 42);
+    assert.deepEqual(actual.slice(0, 21), expectedDiscovery([lexical]));
+    assert.deepEqual(actual.slice(21), expectedDiscovery([expanded]));
+
+    // A case or slash alias represents the same normalized identity, not 42 probes.
+    canonical = "c:/users/runner~1/appdata/local/temp/cocos-cli-fixture";
+    const deduped = discoverMcpEndpoints({ projectRoot: lexical, env: {} });
+    assert.equal(deduped.length, 21);
+    assert.deepEqual(deduped, expectedDiscovery([lexical, canonical]));
+    assert.equal(new Set(deduped).size, 21);
 });
 
 test("path normalization matches Windows case/slashes and preserves macOS case", () => {

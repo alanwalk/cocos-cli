@@ -1,6 +1,6 @@
 {
     "name": "@alanwalk/cocos-cli",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "description": "Cocos Creator 3.x launcher and verified Funplay MCP connection companion.",
     "type": "module",
     "main": "./dist/index.js",
