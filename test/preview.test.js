@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -118,4 +122,111 @@ test("preview refuses a live previous debug port before spawning, and does not s
     }), { code: "PREVIEW_PROFILE_IN_USE" });
     assert.equal(received, 0);
     assert.match(await readFile(join(profile, "DevToolsActivePort"), "utf8"), /11111111/);
+});
+
+test("isolated preview accepts a fresh CDP endpoint after a successful launcher handoff", async (t) => {
+    const fixture = createProjectFixture();
+    const profile = join(getProjectStatePaths(fixture.root).directory, "preview-profile-edge");
+    const browserPath = "/devtools/browser/22222222-2222-4222-8222-222222222222";
+    const tabPath = "/devtools/page/33333333333333333333333333333333";
+    const commands = [];
+    let socket, port, launcherExit;
+    const server = createHttpServer((request, response) => {
+        const ws = "ws://127.0.0.1:" + port;
+        const value = request.url === "/json/version" ? { webSocketDebuggerUrl: ws + browserPath } :
+            [{ id: tabPath.split("/").at(-1), type: "page", url: "about:blank", webSocketDebuggerUrl: ws + tabPath }];
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify(value));
+    });
+    function sendFrame(opcode, value) {
+        const data = Buffer.from(value);
+        assert(data.length < 126, "fixture only sends short frames");
+        socket.write(Buffer.concat([Buffer.from([0x80 | opcode, data.length]), data]));
+    }
+    server.on("upgrade", (request, connection) => {
+        assert.equal(request.url, tabPath);
+        socket = connection;
+        const accept = createHash("sha1").update(request.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+        let buffer = Buffer.alloc(0);
+        socket.on("data", chunk => {
+            buffer = Buffer.concat([buffer, chunk]);
+            while (buffer.length >= 6) {
+                const opcode = buffer[0] & 15, length = buffer[1] & 127;
+                assert(length < 126, "fixture only receives short frames");
+                if (buffer.length < 6 + length) break;
+                const data = buffer.subarray(6, 6 + length).map((value, index) => value ^ buffer[2 + index % 4]);
+                buffer = buffer.subarray(6 + length);
+                if (opcode === 8) { socket.end(); break; }
+                assert.equal(opcode, 1);
+                const { id, method } = JSON.parse(data.toString());
+                commands.push(method);
+                if (method === "Browser.close") {
+                    sendFrame(8, "");
+                    server.close();
+                } else sendFrame(1, JSON.stringify({ id, result: {} }));
+            }
+        });
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    port = server.address().port;
+    t.after(async () => {
+        socket?.destroy();
+        await new Promise(resolve => server.close(resolve));
+        fixture.cleanup();
+    });
+
+    // A genuine child process exits 0 before its successor publishes the fresh debug endpoint.
+    // No actual browser is launched; the loopback test server implements the CDP startup contract.
+    const spawn = childProcess.spawn;
+    let publish;
+    const published = new Promise(resolve => { publish = resolve; });
+    const replacement = t.mock.method(childProcess, "spawn", (_command, _args, options) => {
+        const child = spawn(process.execPath, ["-e", "process.exit(0)"], options);
+        child.once("exit", (code, signal) => {
+            launcherExit = [code, signal];
+            setTimeout(() => publish(writeFile(join(profile, "DevToolsActivePort"), `${port}\n${browserPath}\n`)), 20);
+        });
+        return child;
+    });
+    syncBuiltinESMExports();
+    try {
+        const result = await capturePreviewLogs({
+            projectRoot: fixture.root, browser: { name: "edge", path: "fixture launcher" }, env: process.env,
+            url: new URL("http://127.0.0.1:7456/"), timeoutMs: 2000,
+            onStart: () => sendFrame(1, JSON.stringify({ method: "Page.frameNavigated", params: { frame: { url: "about:blank" } } })),
+            onCleanupError: () => assert.fail("successor browser not closed"),
+        });
+        assert.deepEqual(launcherExit, [0, null]);
+        assert.equal(result.reason, "left-preview");
+        assert.deepEqual(commands, ["Runtime.enable", "Log.enable", "Page.enable", "Page.bringToFront", "Page.navigate", "Browser.close"]);
+    } finally {
+        await published;
+        replacement.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
+test("isolated preview fails immediately on nonzero launcher exit and bounds a successful exit without a fresh endpoint", async (t) => {
+    const fixture = createProjectFixture();
+    t.after(() => fixture.cleanup());
+    const spawn = childProcess.spawn;
+    let exitCode = 7;
+    const replacement = t.mock.method(childProcess, "spawn", (_command, _args, options) =>
+        spawn(process.execPath, ["-e", `process.exit(${exitCode})`], options));
+    syncBuiltinESMExports();
+    const capture = () => capturePreviewLogs({
+        projectRoot: fixture.root, browser: { name: "edge", path: "fixture launcher" }, env: process.env,
+        url: new URL("http://127.0.0.1:7456/"), timeoutMs: 600,
+        onStart: () => assert.fail("no fresh endpoint"), onCleanupError: () => assert.fail("no browser to close"),
+    });
+    const cause = error => error.cause?.cause ?? error.cause;
+    try {
+        await assert.rejects(capture, error => error.code === "PREVIEW_CAPTURE_FAILED" && cause(error)?.message === "浏览器已经退出");
+        exitCode = 0;
+        await assert.rejects(capture, error => error.code === "PREVIEW_CAPTURE_FAILED" && cause(error)?.name === "TimeoutError");
+    } finally {
+        replacement.mock.restore();
+        syncBuiltinESMExports();
+    }
 });

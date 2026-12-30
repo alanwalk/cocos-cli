@@ -327,8 +327,10 @@ async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onSta
         const browserExit = new AbortController();
         child = spawn(browser.path, createPreviewArguments(browser.name, profile), { env, windowsHide: false, stdio: "ignore" });
         exited = new Promise(resolve => {
-            child.once("exit", () => {
-                browserExit.abort(new Error("浏览器已经退出"));
+            child.once("exit", (code, signal) => {
+                // A successful launcher exit can hand the isolated profile to a new browser process.
+                // Only a fresh, verified DevTools endpoint within the original startup deadline is accepted.
+                if (code !== 0 || signal) browserExit.abort(new Error("浏览器已经退出"));
                 resolve();
             });
             child.once("error", error => {
@@ -366,8 +368,10 @@ async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onSta
         process.removeListener("SIGTERM", interrupted);
         closeSync(log);
         if (socket?.readyState === WebSocket.OPEN) {
+            const closed = once(socket, "close", { signal: AbortSignal.timeout(1500) }).catch(() => {});
             socket.send(JSON.stringify({ id: 0, method: "Browser.close" }));
-            await Promise.race([exited, delay(1500, undefined, { ref: false })]);
+            // The launcher may already have exited; wait for the verified browser connection instead.
+            await closed;
         }
         if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
         if (child?.pid && child.exitCode === null && !child.signalCode) {
@@ -376,7 +380,11 @@ async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onSta
         }
         // Preserve this isolated profile for the next preview. If its browser
         // still owns the profile, the next invocation will refuse to attach.
-        if (child?.pid && child.exitCode === null && !child.signalCode) onCleanupError(profile);
+        const activePort = await readActivePort(profile).catch(() => "");
+        const current = activePort !== previous ? parseActivePort(activePort) : null;
+        if ((child?.pid && child.exitCode === null && !child.signalCode) || (current && await portInUse(current.port))) {
+            onCleanupError(profile);
+        }
     }
     return { logPath, profilePath: profile, entries, dropped, reason };
 }
