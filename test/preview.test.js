@@ -124,13 +124,15 @@ test("preview refuses a live previous debug port before spawning, and does not s
     assert.match(await readFile(join(profile, "DevToolsActivePort"), "utf8"), /11111111/);
 });
 
-test("isolated preview accepts a fresh CDP endpoint after a successful launcher handoff", async (t) => {
+async function captureLauncherHandoff(t, stop = "navigate") {
     const fixture = createProjectFixture();
     const profile = join(getProjectStatePaths(fixture.root).directory, "preview-profile-edge");
     const browserPath = "/devtools/browser/22222222-2222-4222-8222-222222222222";
     const tabPath = "/devtools/page/33333333333333333333333333333333";
     const commands = [];
-    let socket, port, launcherExit;
+    const warnings = [];
+    let socket, port, launcherExit, closingTab, closeTimer;
+    let closeProbes = 0, firstCloseProbeAt;
     const server = createHttpServer((request, response) => {
         const ws = "ws://127.0.0.1:" + port;
         const value = request.url === "/json/version" ? { webSocketDebuggerUrl: ws + browserPath } :
@@ -168,9 +170,19 @@ test("isolated preview accepts a fresh CDP endpoint after a successful launcher 
             }
         });
     });
+    // Closing the page websocket does not necessarily close the browser's listening socket yet.
+    // Start the delayed shutdown only after observing the first cleanup TCP probe.
+    server.on("connection", () => {
+        if (!closingTab) return;
+        if (++closeProbes === 1) {
+            firstCloseProbeAt = performance.now();
+            if (stop === "tab-delayed") closeTimer = setTimeout(() => server.close(), 300);
+        }
+    });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     port = server.address().port;
     t.after(async () => {
+        clearTimeout(closeTimer);
         socket?.destroy();
         await new Promise(resolve => server.close(resolve));
         fixture.cleanup();
@@ -190,21 +202,63 @@ test("isolated preview accepts a fresh CDP endpoint after a successful launcher 
         return child;
     });
     syncBuiltinESMExports();
+    const previousInterruptListeners = new Set(process.listeners("SIGINT"));
     try {
         const result = await capturePreviewLogs({
             projectRoot: fixture.root, browser: { name: "edge", path: "fixture launcher" }, env: process.env,
             url: new URL("http://127.0.0.1:7456/"), timeoutMs: 2000,
-            onStart: () => sendFrame(1, JSON.stringify({ method: "Page.frameNavigated", params: { frame: { url: "about:blank" } } })),
-            onCleanupError: () => assert.fail("successor browser not closed"),
+            onStart: () => {
+                if (stop === "navigate") {
+                    sendFrame(1, JSON.stringify({ method: "Page.frameNavigated", params: { frame: { url: "about:blank" } } }));
+                } else if (stop === "interrupt") {
+                    const listeners = process.listeners("SIGINT").filter(listener => !previousInterruptListeners.has(listener));
+                    assert.equal(listeners.length, 1);
+                    listeners[0]();
+                } else {
+                    closingTab = true;
+                    sendFrame(8, "");
+                }
+            },
+            onCleanupError: path => warnings.push(path),
         });
         assert.deepEqual(launcherExit, [0, null]);
-        assert.equal(result.reason, "left-preview");
-        assert.deepEqual(commands, ["Runtime.enable", "Log.enable", "Page.enable", "Page.bringToFront", "Page.navigate", "Browser.close"]);
+        return { result, commands, warnings, closeProbes, closeProbeElapsed: performance.now() - firstCloseProbeAt, profile };
     } finally {
         await published;
         replacement.mock.restore();
         syncBuiltinESMExports();
     }
+}
+
+test("isolated preview accepts a fresh CDP endpoint after a successful launcher handoff", async (t) => {
+    const { result, commands, warnings } = await captureLauncherHandoff(t);
+    assert.equal(result.reason, "left-preview");
+    assert.deepEqual(commands, ["Runtime.enable", "Log.enable", "Page.enable", "Page.bringToFront", "Page.navigate", "Browser.close"]);
+    assert.deepEqual(warnings, []);
+});
+
+test("isolated preview confirms delayed listener shutdown after the last tab closes", async (t) => {
+    const { result, commands, warnings, closeProbes } = await captureLauncherHandoff(t, "tab-delayed");
+    assert.equal(result.reason, "tab-closed");
+    assert.deepEqual(commands, ["Runtime.enable", "Log.enable", "Page.enable", "Page.bringToFront", "Page.navigate"]);
+    assert(closeProbes >= 1, "the fresh port was still listening at cleanup");
+    assert.deepEqual(warnings, []);
+});
+
+test("isolated preview warns when the verified browser port keeps listening after the tab closes", { timeout: 6000 }, async (t) => {
+    const { result, commands, warnings, closeProbes, closeProbeElapsed, profile } = await captureLauncherHandoff(t, "tab-retained");
+    assert.equal(result.reason, "tab-closed");
+    assert.deepEqual(commands, ["Runtime.enable", "Log.enable", "Page.enable", "Page.bringToFront", "Page.navigate"]);
+    assert(closeProbes >= 2);
+    assert(closeProbeElapsed >= 1350, "the persistent listener must be given the bounded shutdown grace period");
+    assert.deepEqual(warnings, [profile]);
+});
+
+test("isolated preview interrupt still closes the verified browser without a warning", async (t) => {
+    const { result, commands, warnings } = await captureLauncherHandoff(t, "interrupt");
+    assert.equal(result.reason, "interrupted");
+    assert.deepEqual(commands, ["Runtime.enable", "Log.enable", "Page.enable", "Page.bringToFront", "Page.navigate", "Browser.close"]);
+    assert.deepEqual(warnings, []);
 });
 
 test("isolated preview fails immediately on nonzero launcher exit and bounds a successful exit without a fresh endpoint", async (t) => {

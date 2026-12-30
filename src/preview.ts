@@ -123,15 +123,28 @@ function parseActivePort(content: string) {
     return { port: Number(port), browserPath };
 }
 
-function portInUse(port: number): Promise<boolean> {
+function portInUse(port: number, timeoutMs = 400): Promise<boolean> {
     return new Promise(resolve => {
         const socket = createConnection({ host: "127.0.0.1", port });
         const finish = (occupied: boolean) => { socket.destroy(); resolve(occupied); };
-        socket.setTimeout(400, () => finish(true));
+        socket.setTimeout(timeoutMs, () => finish(true));
         socket.once("connect", () => finish(true));
         // Only a confirmed refusal proves the previous port is no longer listening.
         socket.once("error", error => finish((error as NodeJS.ErrnoException).code !== "ECONNREFUSED"));
     });
+}
+
+/** The last tab can close before the browser releases its verified DevTools listener. */
+async function portRemainsOpen(port: number): Promise<boolean> {
+    const deadline = performance.now() + 1500;
+    while (true) {
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) return true;
+        if (!await portInUse(port, Math.min(400, remaining))) return false;
+        const wait = Math.min(100, Math.ceil(deadline - performance.now()));
+        if (wait <= 0) return true;
+        await delay(wait);
+    }
 }
 
 /** Never attach to a prior browser, even if its CLI owner has exited. */
@@ -318,6 +331,7 @@ async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onSta
     let child: ReturnType<typeof spawn>;
     let exited: Promise<void>;
     let socket: WebSocket;
+    let verifiedPort: number;
     let bytes = 0;
     let entries = 0;
     let dropped = 0;
@@ -340,6 +354,7 @@ async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onSta
         });
         const connect = AbortSignal.any([startup, browserExit.signal]);
         const socketUrl = await findInitialTab(profile, previous, connect);
+        verifiedPort = Number(socketUrl.port);
         socket = new WebSocket(socketUrl);
         const writeLog = (entry: LogEntry) => {
             const line = JSON.stringify({
@@ -382,7 +397,9 @@ async function captureOwnedPreview({ url, browser, env, timeoutMs = 15000, onSta
         // still owns the profile, the next invocation will refuse to attach.
         const activePort = await readActivePort(profile).catch(() => "");
         const current = activePort !== previous ? parseActivePort(activePort) : null;
-        if ((child?.pid && child.exitCode === null && !child.signalCode) || (current && await portInUse(current.port))) {
+        const verifiedPortOpen = verifiedPort && await portRemainsOpen(verifiedPort);
+        const otherPortOpen = current && current.port !== verifiedPort && await portInUse(current.port);
+        if ((child?.pid && child.exitCode === null && !child.signalCode) || verifiedPortOpen || otherPortOpen) {
             onCleanupError(profile);
         }
     }
