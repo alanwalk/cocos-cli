@@ -50,7 +50,7 @@ npx @alanwalk/cocos-cli --version
 
 ### 浏览器预览与日志
 
-从 1.1.0 起（1.1.1 包含该功能），日常操作默认复用常规浏览器；需要自动采集日志时显式使用 `--isolated`。
+从 1.1.0 起，日常操作默认复用常规浏览器；需要自动采集日志时显式使用 `--isolated`。
 
 先打开目标 Creator 项目并确认 Funplay MCP 在线，在预览工具栏选择浏览器模式，再运行：
 
@@ -69,6 +69,8 @@ cocos mcp preview --project C:\Workspace\evo-cocos --browser edge --isolated --j
 ```
 
 CLI 在项目的 `temp/cocos-cli/preview-profile-edge` 或 `preview-profile-chrome` 使用独立的持久浏览器配置，只打开一个游戏标签页。每次启动禁用浏览器同步和扩展，并抑制首次运行提示；不会使用或修改日常浏览器配置。Edge 的系统隐式登录及组织管理策略仍可能自动引入浏览器帐号，CLI 不修改系统策略，也不保证完全匿名；专用配置用于保留项目网站状态。关闭预览会保留专用配置，后续同项目同浏览器复用；清理 Creator 的 `temp` 时会重新初始化。同一配置已被其他预览占用时命令拒绝启动。Console、未捕获的脚本异常和浏览器报告的网络错误实时写入项目的 `temp/cocos-cli/preview-*.jsonl`，单次上限 8 MiB。关闭测试标签页或按 Ctrl+C 即可结束，CLI 只退出自己启动的独立浏览器，日志会保留。`--json` 在结束时输出 `browserMode: "isolated"`、`logCapture: true`、日志路径、记录数和停止原因，采集提示走 stderr。
+
+1.1.2 修复 Windows Edge 启动进程正常交接时独立预览提前中止的问题。关闭预览时，CLI 最多等待 1.5 秒确认本次已核验的调试端口释放；若端口仍监听或无法确认关闭，仍会显示退出提示。不会接管其他浏览器或终止未知进程。
 
 ## 参考
 

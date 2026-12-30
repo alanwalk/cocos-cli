@@ -21,7 +21,7 @@ test("--version 输出包名和版本", () => {
     const result = runCli(["--version"]);
 
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /^@alanwalk\/cocos-cli 1\.1\.1/m);
+    assert.match(result.stdout, /^@alanwalk\/cocos-cli 1\.1\.2/m);
 });
 
 test("--help 列出核心命令", () => {

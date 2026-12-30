@@ -20,6 +20,8 @@
 
 实机范围覆盖 Windows 和 Web Desktop。2026-12-30 另在 macOS 验证 Edge 独立持久配置冷启动复用、正常项目预览和交给现有常规 Edge 两条路径；常规模式不采集日志，独立模式不会接管其他浏览器。不以无提示推断帐号匿名。其他构建平台以及真实编辑器中的未保存保护、正常退出和重启作为独立验收项。自动回归覆盖了相关的协议、锁、超时和生命周期控制路径。
 
+1.1.2 在 Windows Edge 实机验证了专用浏览器正常启动、实际网页预览及关闭唯一游戏标签页；本次调试端口在页面调试连接关闭后约 150 毫秒实际拒绝连接，CLI 返回成功且未误报退出失败。自动回归另覆盖进程正常交接、异常退出、迟关闭端口、持续监听和取消，不以自动回归代替所有系统的实机验收。
+
 ## 1. 从源码、tarball 和安装后的命令验证
 
 在 CLI 源码根目录运行：
@@ -29,7 +31,7 @@ npm ci
 npm test
 npm run check
 npm pack
-npm install -g ./alanwalk-cocos-cli-1.1.1.tgz
+npm install -g ./alanwalk-cocos-cli-1.1.2.tgz
 cocos --version
 cocos --help
 ```
@@ -44,7 +46,7 @@ cocos --help
 
 ### npm 自动发布
 
-`.github/workflows/npm-publish.yml` 在 GitHub Release 发布时触发。Release tag 必须与 `package.json` 一致，例如版本 `1.1.1` 对应 `v1.1.1`。Windows、macOS 和 Linux 的打包验收通过后，Ubuntu job 使用 npm Trusted Publishing 发布。正式版用 `latest`，预发布版用 `next`。
+`.github/workflows/npm-publish.yml` 在 GitHub Release 发布时触发。Release tag 必须与 `package.json` 一致，例如版本 `1.1.2` 对应 `v1.1.2`。Windows、macOS 和 Linux 的打包验收通过后，Ubuntu job 使用 npm Trusted Publishing 发布。正式版用 `latest`，预发布版用 `next`。
 
 在 npm 包设置的 **Trusted Publishing** 中添加 GitHub Actions，组织或用户填写 `alanwalk`，仓库填写 `cocos-cli`，工作流文件名填写 `npm-publish.yml`，并允许 `npm publish`。如果包还未在 registry 建档，先由有权限的账号完成首次发布，再为后续版本配置此流程。 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
 
